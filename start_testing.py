@@ -26,7 +26,7 @@ if project_root not in sys.path:
 
 # RUNNING RELATED
 async def process_model(client, model_idx, model, prompt, file_name, save_folder, save_response, model_config):
-    """对模型发送具体请求
+    """对模型发送具体请求，使用流式请求以测量TTFT
 
     Args:
         client (AsyncClient): 用于异步发送请求的client
@@ -39,7 +39,7 @@ async def process_model(client, model_idx, model, prompt, file_name, save_folder
         model_config(dict): 模型请求时额外参数
 
     Returns:
-        records: 用于评估的模型生成信息
+        records: 用于评估的模型生成信息，包含TTFT、TPOT等指标
     """
     start_time = time.time()
     record = {
@@ -53,29 +53,76 @@ async def process_model(client, model_idx, model, prompt, file_name, save_folder
     config = {"model": model['name'], "messages": prompt}
     if model_config is not None:
         config.update(model_config)
+    stream_config = {**config, "stream": True, "stream_options": {"include_usage": True}}
     try:
-        response = await client.post(
+        ttft = -1
+        full_content = ""
+        tool_calls = []
+        prompt_token_len = 0
+        decode_token_len = 0
+
+        async with client.stream(
+            "POST",
             f"{model['url']}/v1/chat/completions",
-            json=config,
+            json=stream_config,
             headers={"Authorization": f"Bearer {api_key}"}
-        )
-        response.raise_for_status()
-        result = response.json()
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                line = line.strip()
+                if not line or not line.startswith("data: "):
+                    continue
+                data_str = line[6:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                choices = chunk.get("choices", [])
+                if choices:
+                    delta = choices[0].get("delta", {})
+                    content = delta.get("content")
+                    if content is not None and ttft < 0:
+                        ttft = time.time() - start_time
+                    if content:
+                        full_content += content
+                    tc = delta.get("tool_calls")
+                    if tc:
+                        tool_calls.extend(tc)
+
+                usage = chunk.get("usage")
+                if usage:
+                    prompt_token_len = usage.get("prompt_tokens", 0)
+                    decode_token_len = usage.get("completion_tokens", 0)
+
         record['end_time'] = datetime.now().isoformat()
         start_time_datetime = datetime.fromisoformat(record['start_time'])
         end_time_datetime = datetime.fromisoformat(record['end_time'])
         record["elapsed_time"] = (end_time_datetime - start_time_datetime).total_seconds()
-        record['prompt_token_len'] = result['usage']['prompt_tokens']
-        record['decode_token_len'] = result['usage']['completion_tokens']
-        record["response"] = result['choices'][0]['message']
+        record['prompt_token_len'] = prompt_token_len
+        record['decode_token_len'] = decode_token_len
+        record['ttft'] = round(ttft, 6) if ttft > 0 else -1
+        if ttft > 0 and decode_token_len > 1:
+            record['tpot'] = round((record['elapsed_time'] - ttft) / (decode_token_len - 1), 6)
+        elif ttft > 0 and decode_token_len == 1:
+            record['tpot'] = round(record['elapsed_time'] - ttft, 6)
+        else:
+            record['tpot'] = -1
+        record["response"] = {
+            "role": "assistant",
+            "content": full_content,
+            "tool_calls": tool_calls
+        }
     except httpx.HTTPError as http_error:
         logger.error(f"HTTPError processing model {model['name']} for file {file_name}: {http_error}")
-        return http_error, -1, -1, -1, -1, -1
+        return http_error, -1, -1, -1, -1, -1, -1, -1
     except Exception as e:
         record["elapsed_time"] = time.time() - start_time
         record["error"] = str(e)
         logger.error(f"Error processing model {model['name']} for file {file_name}: {e}")
-        return e, -1, -1, -1, -1, -1
+        return e, -1, -1, -1, -1, -1, -1, -1
 
     # save res to file
     if save_response is True:
@@ -86,7 +133,7 @@ async def process_model(client, model_idx, model, prompt, file_name, save_folder
         with open(model_file_path, 'w', encoding='utf-8') as f:
             json.dump(record, f, indent=4, ensure_ascii=False)
     return record['response'], record['prompt_token_len'], record['decode_token_len'], record['elapsed_time'], record[
-        'start_time'], record['end_time']
+        'start_time'], record['end_time'], record['ttft'], record['tpot']
 
 
 async def process_file(load_path, file_name, models, save_path, save_response, eval_dict, model_config):
@@ -122,7 +169,7 @@ async def process_file(load_path, file_name, models, save_path, save_response, e
     for idx, result in enumerate(results):
         if result:
             try:
-                response, prompt_token_len, decode_token_len, elapsed_time, start_time, end_time = result
+                response, prompt_token_len, decode_token_len, elapsed_time, start_time, end_time, ttft, tpot = result
             except (ValueError, TypeError) as e:
                 logger.error("Failed to unpack result:")
                 logger.error(f"Result: {result}")
@@ -135,7 +182,9 @@ async def process_file(load_path, file_name, models, save_path, save_response, e
                     'decode_token_len': decode_token_len,
                     'elapsed_time': elapsed_time,
                     "start_time": start_time,
-                    "end_time": end_time
+                    "end_time": end_time,
+                    "ttft": ttft,
+                    "tpot": tpot
                 }
             )
         else:
